@@ -478,8 +478,8 @@ class DataaftalerApp:
                 ) from e
 
             asyncio.run(populate_queue(workqueue, self.reporter, excel_path))
-            asyncio.run(process_workqueue(workqueue, self.reporter))
-            asyncio.run(finalize(workqueue, self.reporter))
+            processed = asyncio.run(process_workqueue(workqueue, self.reporter))
+            asyncio.run(finalize(workqueue, self.reporter, processed))
         except StopRequested:
             self.reporter.log("Kørsel stoppet af bruger.", "warning")
         except Exception as e:
