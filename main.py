@@ -85,18 +85,24 @@ async def populate_queue(
 
 async def process_workqueue(
     workqueue: Workqueue, reporter: ProgressReporter | None = None
-):
-    """Process items from the workqueue, applying each change in STIL."""
+) -> set[str]:
+    """Process items from the workqueue, applying each change in STIL.
+
+    Returns:
+        set[str]: Referencerne på de elementer, der er taget fra køen i denne
+        kørsel - også dem der endte som fejlet eller afventer bruger.
+    """
     reporter = reporter or NullReporter()
     reporter.phase("Behandl kø")
     logger.info("Behandler arbejdskøen...")
 
     error_count = 0
+    processed: set[str] = set()
 
     if ats_functions.count_new_items(workqueue) == 0:
         logger.info("Arbejdskøen er tom.")
         reporter.log("Arbejdskøen er tom - der er intet at behandle.")
-        return
+        return processed
 
     try:
         startup(reporter)
@@ -104,6 +110,7 @@ async def process_workqueue(
             for item in workqueue:
                 # Cooperative pause/stop point (raises StopRequested under the GUI).
                 reporter.checkpoint()
+                processed.add(str(item.reference))
                 try:
                     with item:
                         data, reference = ats_functions.get_item_info(item)
@@ -151,14 +158,24 @@ async def process_workqueue(
     finally:
         close()
 
+    return processed
 
-async def finalize(workqueue: Workqueue, reporter: ProgressReporter | None = None):
-    """Finalize process and produce the end-result summary."""
+
+async def finalize(
+    workqueue: Workqueue,
+    reporter: ProgressReporter | None = None,
+    references: set[str] | None = None,
+):
+    """Finalize process and produce the end-result summary.
+
+    ``references`` begrænser opsummeringen til de elementer, der er behandlet i
+    den aktuelle kørsel; ``None`` opsummerer hele køen.
+    """
     reporter = reporter or NullReporter()
     logger.info("Afslutter processen...")
 
     try:
-        finalize_process(workqueue, reporter)
+        finalize_process(workqueue, reporter, references)
         logger.info("Færdig med at afslutte processen.")
 
     except BusinessError as e:
@@ -267,10 +284,11 @@ if __name__ == "__main__":
         if "--queue" in sys.argv:
             asyncio.run(populate_queue(prod_workqueue, reporter))
 
+        processed_refs: set[str] | None = None
         if "--process" in sys.argv:
-            asyncio.run(process_workqueue(prod_workqueue, reporter))
+            processed_refs = asyncio.run(process_workqueue(prod_workqueue, reporter))
 
         if "--finalize" in sys.argv:
-            asyncio.run(finalize(prod_workqueue, reporter))
+            asyncio.run(finalize(prod_workqueue, reporter, processed_refs))
 
     sys.exit(0)

@@ -53,12 +53,29 @@ def format_summary_message(summary: dict, unit: str = "kø-elementer") -> str:
 def finalize_process(
     workqueue: Workqueue,
     reporter: ProgressReporter | None = None,
+    references: set[str] | None = None,
 ) -> dict:
-    """Summarise the workqueue outcome and report it. Returns the summary dict."""
+    """Opsummér udfaldet af arbejdskøens elementer og rapportér det.
+
+    Elementernes status hentes fra Automation Server
+    (``GET /workqueues/{id}/items``).
+
+    Args:
+        workqueue: Arbejdskøen, der opsummeres.
+        reporter: Modtager af fase, opsummering og loglinje.
+        references: Referencerne på de elementer, der skal tælles med, typisk
+            dem der er behandlet i den aktuelle kørsel. ``None`` tæller hele køen.
+
+    Returns:
+        dict: Opsummering med nøglerne ``godkendt``, ``venter``, ``afvist``,
+        ``slettet``, ``fejlet``, ``afventer_bruger`` og ``i_alt``.
+    """
     reporter = reporter or NullReporter()
     reporter.phase("Afslut")
 
     rows = ats_functions.get_workqueue_items(workqueue, return_data=True)
+    if references is not None:
+        rows = {ref: row for ref, row in rows.items() if ref in references}
 
     summary = {
         "godkendt": 0,
