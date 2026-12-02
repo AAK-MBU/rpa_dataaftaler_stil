@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -42,6 +43,7 @@ _UPDATE_DIR_NAME = ".update"
 # Navne i app\ der tilhører brugeren/maskinen og aldrig erstattes.
 _KEEP_NAMES = {".venv", ".env", "Output"}
 _CREATE_NO_WINDOW = 0x08000000
+_RESTART_WAIT = 30  # sekunder genstarten højst venter på, at den gamle proces lukker
 
 
 @dataclass
@@ -143,11 +145,76 @@ def _move(src: Path, dst: Path, attempts: int = 5) -> None:
             time.sleep(0.5 * attempt)
 
 
+def _clear_readonly_and_retry(func, path, _exc) -> None:  # noqa: ANN001
+    """``rmtree``-fejlhåndtering: fjern skrivebeskyttelsen og prøv igen.
+
+    Windows nægter at slette filer med attributten skrivebeskyttet
+    (``PermissionError``), fx filer under ``.dist-info``/``.egg-info``.
+    """
+    os.chmod(path, stat.S_IWRITE)  # noqa: PTH101
+    func(path)
+
+
+def _rmtree(path: Path, attempts: int = 5) -> None:
+    """Slet mappen ``path`` rekursivt, også skrivebeskyttede og kortvarigt låste filer.
+
+    Raises:
+        OSError: Hvis mappen stadig ikke kan slettes efter ``attempts`` forsøg.
+    """
+    for attempt in range(1, attempts + 1):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+            return
+        except OSError:
+            if attempt == attempts:
+                raise
+            time.sleep(0.5 * attempt)
+
+
+def _try_rmtree(path: Path) -> bool:
+    """Slet ``path`` som ``_rmtree``, men log fejl i stedet for at rejse dem.
+
+    Returns:
+        True hvis mappen er væk bagefter.
+    """
+    try:
+        _rmtree(path)
+    except OSError:
+        logger.warning("Kunne ikke slette %s", path, exc_info=True)
+    return not path.exists()
+
+
 def _remove(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
+        _rmtree(path)
     else:
-        path.unlink()
+        try:
+            path.unlink()
+        except PermissionError:
+            os.chmod(path, stat.S_IWRITE)  # noqa: PTH101
+            path.unlink()
+
+
+def _new_work_dir(install_dir: Path) -> Path:
+    """Opret en tom arbejdsmappe til opdateringen.
+
+    Normalt ``<install>\\.update``. Rester fra en tidligere opdatering slettes
+    først; kan de ikke slettes (fx låste eller skrivebeskyttede filer), bruges
+    en ny mappe ``.update-<tidsstempel>``, så opdateringen ikke blokeres.
+    Ældre ``.update-*``-mapper forsøges ryddet op samtidig.
+    """
+    for stale in install_dir.glob(f"{_UPDATE_DIR_NAME}-*"):
+        if stale.is_dir():
+            _try_rmtree(stale)
+
+    work_dir = install_dir / _UPDATE_DIR_NAME
+    if work_dir.exists() and not _try_rmtree(work_dir):
+        work_dir = install_dir / f"{_UPDATE_DIR_NAME}-{time.strftime('%Y%m%d-%H%M%S')}"
+        logger.warning("Bruger %s som arbejdsmappe i stedet", work_dir)
+    work_dir.mkdir(exist_ok=True)
+    return work_dir
 
 
 def _keep_names(app_dir: Path) -> set[str]:
@@ -175,9 +242,7 @@ def apply_update(release: ReleaseInfo) -> None:
         raise RuntimeError("Opdatering kræver, at programmet kører fra en release-zip.")
     install_dir = config.INSTALL_DIR
     app_dir = config.CODE_DIR
-    work_dir = install_dir / _UPDATE_DIR_NAME
-    shutil.rmtree(work_dir, ignore_errors=True)
-    work_dir.mkdir()
+    work_dir = _new_work_dir(install_dir)
     backup_dir = work_dir / "old"
     succeeded = False
 
@@ -214,7 +279,8 @@ def apply_update(release: ReleaseInfo) -> None:
         if not succeeded and backup_dir.exists() and any(backup_dir.iterdir()):
             logger.error("Gamle programfiler ligger i %s", backup_dir)
         else:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            # En mappe der ikke kan slettes nu, ryddes op ved næste opdatering.
+            _try_rmtree(work_dir)
     logger.info("Opdateret til version %s", release.version)
 
 
@@ -245,13 +311,35 @@ def _swap_app_dir(app_dir: Path, new_app: Path, backup_dir: Path) -> None:
 def restart() -> None:
     """Start programmet igen via launcheren i installationsmappen.
 
-    Launcheren kører ``uv sync``, hvis den nye version har ændrede afhængigheder.
+    Launcheren startes først, når denne proces er afsluttet (højst
+    ``_RESTART_WAIT`` sekunder). Launcheren kører ``uv sync``, hvis den nye
+    version har ændrede afhængigheder, og ``uv sync`` kan ikke slette den gamle
+    versions filer i ``.venv\\Lib\\site-packages`` (fx ``.dist-info``),
+    mens den gamle Python-proces stadig kører.
     """
     if config.INSTALL_DIR is None:
         return
     launcher = config.INSTALL_DIR / config.OUTER_LAUNCHER_NAME
+
+    def ps_quote(value: object) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    script = (
+        f"Wait-Process -Id {os.getpid()} -Timeout {_RESTART_WAIT} "
+        "-ErrorAction SilentlyContinue; "
+        f"Start-Process -FilePath {ps_quote(launcher)} "
+        f"-WorkingDirectory {ps_quote(config.INSTALL_DIR)}"
+    )
     subprocess.Popen(  # noqa: S603
-        ["cmd.exe", "/c", "start", "", str(launcher)],  # noqa: S607
+        [  # noqa: S607
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ],
         cwd=config.INSTALL_DIR,
         creationflags=_CREATE_NO_WINDOW if sys.platform.startswith("win") else 0,
     )
